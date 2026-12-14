@@ -56,6 +56,34 @@ Keep in mind:
 
 The raw results aren't in the repo, but you can [run the benchmark yourself](#try-it-out).
 
+## Results from other models
+
+Community runs with the same harness, all five tasks, five runs each, `--effort high`, Claude Code.
+
+| Average for all five tasks | Opus 5.5 (above) | Sonnet 5.5 | Haiku 5.5 |
+| --- | ---: | ---: | ---: |
+| **Cost, CA → VSA** | $3.70 → $3.33 (**-10%**) | $1.74 → $1.66 (**-5%**) | $0.47 → $0.43 (**-10%**) |
+| Source files changed | -47% | -48% | -47% |
+| Files read | -44% | -32% | -18% |
+| Output tokens | -7% | -5% | -10% |
+| Time | -6% | -4% | -14% |
+| Correct runs | 50/50 | 50/50 | 50/50 |
+
+Average cost per task, CA → VSA:
+
+| Task | Sonnet 5.5 | Haiku 5.5 |
+| --- | ---: | ---: |
+| T01 Reschedule a booking | $0.29 → $0.26 (-11%) | $0.040 → $0.032 (-20%) |
+| T02 Premium discount | $0.51 → $0.47 (-8%) | $0.152 → $0.068 (-55%) |
+| T03 Back-to-back bug | $0.08 → $0.06 (-24%) | $0.010 → $0.010 (0%) |
+| T04 Utilization report | $0.28 → $0.24 (-15%) | $0.036 → $0.034 (-6%) |
+| T05 Opening hours | $0.58 → $0.63 (**+8%**) | $0.238 → $0.284 (**+19%**) |
+
+- **VSA is cheaper overall on every model tested.** The agent also changed about half as many source files in VSA with every model.
+- **T05 flips with the smaller models.** On the largest task, Sonnet and Haiku spent more in VSA, while Opus still saved 10%. They read fewer files there, but took longer to finish.
+- **The Sonnet gap is small.** With medians instead of means, Sonnet's total cost is about the same in both apps (VSA/CA = 1.01).
+- Runs by [@Undermove](https://github.com/Undermove) on macOS, .NET 11.0.101.
+
 ## What's inside
 
 | Path | What it is |

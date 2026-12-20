@@ -8,6 +8,10 @@ records the cost, tokens, time and files touched. Hidden tests decide whether th
 
 **In my runs, the same work cost about 10% less in the VSA app.**
 
+I also ran a [second experiment with Tirion, Codex CLI and Claude Code](benchmarks/tirion/README.md).
+This time I kept the model fixed within each comparison and changed the coding agent.
+The write-up includes results for both architectures and the numbers from all 80 runs.
+
 ## My thesis
 
 **Vertical slices are cheaper for AI agents to work in.**
@@ -49,12 +53,12 @@ I see this as directional evidence for the thesis. The file counts fit my explan
 Keep in mind:
 
 - Both apps are small, about 2,000 lines each. A bigger codebase could give different results.
-- I only tested one agent with one model.
+- For this first experiment I only tested one agent with one model.
 - I didn't compare the quality of the code beyond the build, the analyzers and the tests.
 - I threw out an earlier batch, because the VSA app started with build warnings that the agent stopped to fix.
 - In these runs the instructions were in `CLAUDE.md`. I moved them to `AGENTS.md` when I published the repo.
 
-The raw results aren't in the repo, but you can [run the benchmark yourself](#try-it-out).
+I didn't include the raw results from the original 50 runs. You can [run the benchmark yourself](#try-it-out).
 
 ## What's inside
 

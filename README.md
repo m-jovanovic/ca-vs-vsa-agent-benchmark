@@ -12,6 +12,9 @@ I also ran a [second experiment with Tirion, Codex CLI and Claude Code](benchmar
 This time I kept the model fixed within each comparison and changed the coding agent.
 The write-up includes results for both architectures and the numbers from all 80 runs.
 
+I later [repeated the benchmark with Opus 5.5 and Opus 5.6](benchmarks/opus-5-6/README.md).
+VSA was cheaper with both models, by 11% and 9%.
+
 ## My thesis
 
 **Vertical slices are cheaper for AI agents to work in.**
@@ -89,7 +92,7 @@ Each app has an `AGENTS.md` that explains its layout and conventions. `CLAUDE.md
 - Git
 - [Claude Code](https://claude.com/claude-code), installed and logged in (only needed for real agent runs)
 
-I've only run the harness on Windows. Nothing in it should be Windows-specific.
+I've run the harness on Windows and macOS.
 
 ## Try it out
 

@@ -27,6 +27,7 @@ try
         "stats" => Commands.Stats(bench),
         "analyze" => Commands.Analyze(cli),
         "probe" => await Commands.Probe(bench, cli),
+        "self-test" => Commands.SelfTest(bench),
         _ => Commands.Help()
     };
 }
@@ -68,15 +69,16 @@ static class Commands
         Console.WriteLine("""
             CA vs VSA agent benchmark
 
-            run      --task T01[,T02|all] [--arch ca,vsa] [--runs 3] [--model sonnet] [--effort high]
+            run      --task T01[,T02|all] [--arch ca,vsa] [--runs 3] [--agent claude|agy] [--model sonnet] [--effort high]
                      [--no-agents-md] [--parallel] [--yolo] [--timeout-min 30] [--label name]
                      [--work-dir path] [--keep-workspaces] [--dry-run]
             prepare  --arch ca|vsa [--task T01] --out <dir> [--no-agents-md]
             grade    --workspace <dir> --task T01 [--out <dir>]
-            report   [--results <dir>] [--run <runId>]
+            report   [--results <dir>] [--run <runId>] [--combine]
             analyze  --transcript <transcript.jsonl> [--workspace <dir the agent ran in>]
             stats
-            probe    [--arch vsa] [--model sonnet] [--no-agents-md]   (one short session: what instructions can the agent see?)
+            probe    [--arch vsa] [--agent claude|agy] [--model sonnet] [--effort high] [--no-agents-md]   (one short session: what instructions can the agent see?)
+            self-test                                                                                      (verify parser, cost handling and reporting against fixtures)
             """);
         return 0;
     }
@@ -86,13 +88,11 @@ static class Commands
         string[] tasks = bench.ResolveTasks(cli.Get("task") ?? throw new BenchException("--task is required"));
         string[] arches = (cli.Get("arch") ?? "ca,vsa").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         int runs = int.Parse(cli.Get("runs") ?? "1", CultureInfo.InvariantCulture);
-        var settings = new AgentSettings(
-            Model: cli.Get("model") ?? "sonnet",
-            Effort: cli.Get("effort"),
-            AgentsMd: !cli.Has("no-agents-md"),
-            Yolo: cli.Has("yolo"),
-            Timeout: TimeSpan.FromMinutes(double.Parse(cli.Get("timeout-min") ?? "30", CultureInfo.InvariantCulture)),
-            DryRun: cli.Has("dry-run"));
+        AgentSettings settings = AgentSettings.FromCli(
+            cli,
+            timeout: TimeSpan.FromMinutes(double.Parse(cli.Get("timeout-min") ?? "30", CultureInfo.InvariantCulture)),
+            yolo: cli.Has("yolo"),
+            dryRun: cli.Has("dry-run"));
 
         string runId = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) +
                        (cli.Get("label") is { } label ? "-" + label : "");
@@ -100,7 +100,7 @@ static class Commands
         string resultsRoot = Path.Combine(bench.Results, runId);
         Directory.CreateDirectory(resultsRoot);
 
-        Console.WriteLine($"Run {runId}: tasks={string.Join(',', tasks)} arches={string.Join(',', arches)} runs={runs} model={settings.Model}" +
+        Console.WriteLine($"Run {runId}: agent={settings.Agent} tasks={string.Join(',', tasks)} arches={string.Join(',', arches)} runs={runs} model={settings.Model}" +
                           $"{(settings.Effort is null ? "" : " effort=" + settings.Effort)} agentsMd={settings.AgentsMd}");
         Console.WriteLine($"  workspaces: {workRoot}");
         Console.WriteLine($"  results:    {resultsRoot}");
@@ -159,7 +159,7 @@ static class Commands
         string prompt = File.ReadAllText(bench.TaskFile(task)) + PromptFooter;
         File.WriteAllText(Path.Combine(resultDir, "prompt.md"), prompt);
 
-        Console.WriteLine($"{tag} agent running ({settings.Model})");
+        Console.WriteLine($"{tag} agent running ({settings.Agent}: {settings.Model}{(settings.Effort is null ? "" : "/" + settings.Effort)})");
         AgentRun agent = await Agent.Run(settings, workspace, prompt, resultDir);
         Console.WriteLine($"{tag} agent finished in {agent.WallSeconds:F0}s, exit {agent.ExitCode}{(agent.TimedOut ? " (timed out)" : "")}");
 
@@ -169,7 +169,17 @@ static class Commands
             File.WriteAllText(Path.Combine(resultDir, "init.json"), init.ToJsonString(Json.Indented));
         }
 
-        MemoryAudit memory = MemoryAudit.CheckAndClean(workspace, resultDir);
+        MemoryAudit memory;
+        if (settings.Agent == AgentKind.Claude)
+        {
+            memory = MemoryAudit.CheckAndClean(workspace, resultDir);
+        }
+        else
+        {
+            CleanupResult cleanup = await AgyCleanup.CleanConversation(transcript.ConversationId, bench.Root);
+            memory = new MemoryAudit("", [], cleanup);
+        }
+
         DiffStats diff = await Workspace.Diff(workspace, resultDir);
 
         Console.WriteLine($"{tag} grading");
@@ -181,16 +191,17 @@ static class Commands
             ["task"] = task,
             ["arch"] = arch,
             ["run"] = run,
+            ["agent"] = settings.Agent,
             ["model"] = settings.Model,
             ["effort"] = settings.Effort,
             ["agentsMd"] = settings.AgentsMd,
-            ["permissionMode"] = settings.Yolo ? "bypassPermissions" : "acceptEdits+allowlist",
+            ["permissionMode"] = settings.PermissionMode,
             ["dryRun"] = settings.DryRun,
             ["startedAt"] = agent.StartedAt.ToString("o", CultureInfo.InvariantCulture),
             ["wallSeconds"] = Math.Round(agent.WallSeconds, 1),
             ["exitCode"] = agent.ExitCode,
             ["timedOut"] = agent.TimedOut,
-            ["claude"] = transcript.ToJson(),
+            [settings.Agent] = transcript.ToJson(),
             ["diff"] = diff.ToJson(),
             ["grade"] = grade.ToJson(),
             ["memory"] = memory.ToJson()
@@ -198,14 +209,20 @@ static class Commands
 
         File.WriteAllText(Path.Combine(resultDir, "result.json"), result.ToJsonString(Json.Indented));
 
+        string costText = transcript.CostUsd is { } cost ? $"${cost:F2}" : "cost N/A";
         Console.WriteLine(
             $"{tag} {(grade.Correct ? "CORRECT" : "INCORRECT")}  baseline {grade.BaselinePassed}/{grade.BaselineTotal}  " +
-            $"task {grade.TaskPassed}/{grade.TaskTotal}  ${transcript.CostUsd:F2}  {transcript.TotalTokens:N0} tokens  " +
+            $"task {grade.TaskPassed}/{grade.TaskTotal}  {costText}  {transcript.TotalTokens:N0} tokens  " +
             $"{transcript.NumTurns} turns");
 
         if (memory.Files.Count > 0)
         {
             Console.WriteLine($"{tag} WARNING: the session left {memory.Files.Count} file(s) in {memory.ProjectDir}; copied to claude-project/ and removed");
+        }
+
+        if (memory.ConversationCleanup is { Attempted: true, Succeeded: false } failedCleanup)
+        {
+            Console.WriteLine($"{tag} WARNING: failed to clean up agy conversation {failedCleanup.ConversationId}: {failedCleanup.Error}");
         }
     }
 
@@ -214,9 +231,11 @@ static class Commands
     public static async Task<int> Probe(Bench bench, Cli cli)
     {
         string arch = cli.Get("arch") ?? "vsa";
-        var settings = new AgentSettings(
-            Model: cli.Get("model") ?? "sonnet", Effort: null, AgentsMd: !cli.Has("no-agents-md"),
-            Yolo: false, Timeout: TimeSpan.FromMinutes(5), DryRun: false);
+        AgentSettings settings = AgentSettings.FromCli(
+            cli,
+            timeout: TimeSpan.FromMinutes(5),
+            yolo: false,
+            dryRun: false);
 
         string root = Path.Combine(Path.GetTempPath(), "ca-vsa-bench", "probe-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
         string workspace = Path.Combine(root, "workspace");
@@ -224,27 +243,50 @@ static class Commands
         Directory.CreateDirectory(resultDir);
 
         await Workspace.Prepare(bench, arch, workspace, settings.AgentsMd);
-        const string prompt = """
+        string systemPromptName = settings.Agent == AgentKind.Agy ? "Antigravity CLI" : "Claude Code";
+        string prompt = $"""
             Do not use any tools. List every source of instructions or memory in your context other than this message and
-            the built-in Claude Code system prompt: each AGENTS.md, CLAUDE.md or rules file (with its path), any auto-memory or MEMORY.md
+            the built-in {systemPromptName} system prompt: each AGENTS.md, CLAUDE.md or rules file (with its path), any auto-memory or MEMORY.md
             content, any skills, plugins, hooks or MCP servers. For each, give its path and its first line verbatim.
             If there are none of a kind, say "none". Do not guess.
             """;
         await Agent.Run(settings, workspace, prompt, resultDir);
 
         Transcript t = Transcript.Parse(Path.Combine(resultDir, "transcript.jsonl"), workspace);
-        MemoryAudit memory = MemoryAudit.CheckAndClean(workspace, resultDir);
-        string answer = File.ReadLines(Path.Combine(resultDir, "transcript.jsonl"))
-            .Select(l => { try { return JsonNode.Parse(l); } catch (JsonException) { return null; } })
-            .Where(e => e?["type"]?.GetValue<string>() == "result")
-            .Select(e => e?["result"]?.ToString())
-            .LastOrDefault() ?? "(no result event; see transcript.jsonl)";
+        MemoryAudit memory;
+        if (settings.Agent == AgentKind.Claude)
+        {
+            memory = MemoryAudit.CheckAndClean(workspace, resultDir);
+        }
+        else
+        {
+            CleanupResult cleanup = await AgyCleanup.CleanConversation(t.ConversationId, bench.Root);
+            memory = new MemoryAudit("", [], cleanup);
+        }
 
-        Console.WriteLine($"model: {t.SessionModel}");
+        string answer = t.ResultText ?? "(no result event; see transcript.jsonl)";
+
+        Console.WriteLine($"agent: {settings.Agent}");
+        Console.WriteLine($"model: {t.SessionModel ?? settings.Model}{(settings.Effort is null ? "" : $" (effort: {settings.Effort})")}");
         Console.WriteLine($"tools: {string.Join(", ", t.Init?["tools"]?.AsArray().Select(x => x?.ToString()) ?? [])}");
-        Console.WriteLine($"mcp servers: {t.Init?["mcp_servers"]?.AsArray().Count ?? 0}, skills: {t.Init?["skills"]?.AsArray().Count ?? 0}, plugins: {t.Init?["plugins"]?.AsArray().Count ?? 0}");
-        Console.WriteLine($"project state left in ~/.claude/projects: {memory.Files.Count} file(s)");
-        Console.WriteLine($"cost: ${t.CostUsd:F3}");
+        if (settings.Agent == AgentKind.Claude)
+        {
+            Console.WriteLine($"mcp servers: {t.Init?["mcp_servers"]?.AsArray().Count ?? 0}, skills: {t.Init?["skills"]?.AsArray().Count ?? 0}, plugins: {t.Init?["plugins"]?.AsArray().Count ?? 0}");
+            Console.WriteLine($"project state left in ~/.claude/projects: {memory.Files.Count} file(s)");
+            Console.WriteLine(t.CostUsd is { } cost ? $"cost: ${cost:F3}" : "cost: N/A");
+        }
+        else
+        {
+            Console.WriteLine($"permission mode: {t.Init?["permission_mode"]}");
+            Console.WriteLine($"tokens: {t.TotalTokens:N0} (in {t.InputTokens:N0}, cache {t.CacheReadTokens:N0}, out {t.OutputTokens:N0})");
+            if (memory.ConversationCleanup is { Attempted: true } cleanup)
+            {
+                Console.WriteLine(cleanup.Succeeded
+                    ? $"conversation cleanup: cleaned ({cleanup.ConversationId})"
+                    : $"WARNING: failed to clean up agy conversation {cleanup.ConversationId}: {cleanup.Error}");
+            }
+        }
+
         Console.WriteLine();
         Console.WriteLine(answer);
         Console.WriteLine();
@@ -292,7 +334,8 @@ static class Commands
         List<RunRow> rows = [.. files
             .Select(f => RunRow.From(JsonNode.Parse(File.ReadAllText(f))!))
             .Where(r => cli.Get("run") is not { } runId || r.RunId == runId)
-            .OrderBy(r => r.Task).ThenBy(r => r.Arch).ThenBy(r => r.Run)];
+            .OrderBy(r => r.Agent).ThenBy(r => r.Model).ThenBy(r => r.Effort)
+            .ThenBy(r => r.Task).ThenBy(r => r.Arch).ThenBy(r => r.Run)];
 
         if (rows.Count == 0)
         {
@@ -301,7 +344,7 @@ static class Commands
         }
 
         string scope = cli.Get("run") ?? "all-runs";
-        string markdown = ReportWriter.Markdown(rows, scope);
+        string markdown = ReportWriter.Markdown(rows, scope, combineConfigs: cli.Has("combine"));
         string reportDir = cli.Get("run") is { } id ? Path.Combine(resultsDir, id) : resultsDir;
         File.WriteAllText(Path.Combine(reportDir, "report.md"), markdown);
         File.WriteAllText(Path.Combine(reportDir, "runs.csv"), ReportWriter.Csv(rows));
@@ -341,6 +384,8 @@ static class Commands
         Console.WriteLine("Migrations are excluded. Tokens are a rough chars/4 estimate of reading every source file once.");
         return 0;
     }
+
+    public static int SelfTest(Bench bench) => SelfTests.Run(bench);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -494,10 +539,75 @@ sealed class DiffStats
 }
 
 // ------------------------------------------------------------------------------------------------
-// Agent: headless Claude Code, isolated from the user's global config
+// Agent: headless Claude Code (default) or Antigravity CLI (agy)
 // ------------------------------------------------------------------------------------------------
 
-sealed record AgentSettings(string Model, string? Effort, bool AgentsMd, bool Yolo, TimeSpan Timeout, bool DryRun);
+static class AgentKind
+{
+    public const string Claude = "claude";
+    public const string Agy = "agy";
+
+    public const string DefaultClaudeModel = "sonnet";
+    public const string DefaultAgyModel = "gemini-4-neon";
+    public const string DefaultAgyEffort = "high";
+
+    private static readonly string[] EffortSuffixes = ["-none", "-low", "-medium", "-high", "-xhigh", "-max"];
+
+    public static string Parse(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return Claude;
+        }
+
+        string normalized = value.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            Claude => Claude,
+            Agy => Agy,
+            _ => throw new BenchException($"Unknown --agent '{value}' (expected '{Claude}' or '{Agy}').")
+        };
+    }
+
+    public static bool HasEffortSuffix(string model) =>
+        EffortSuffixes.Any(s => model.EndsWith(s, StringComparison.OrdinalIgnoreCase));
+}
+
+sealed record AgentSettings(string Agent, string Model, string? Effort, bool AgentsMd, bool Yolo, TimeSpan Timeout, bool DryRun)
+{
+    public string PermissionMode => Agent == AgentKind.Agy
+        ? (Yolo ? "dangerously-skip-permissions" : "accept-edits+allowlist")
+        : (Yolo ? "bypassPermissions" : "acceptEdits+allowlist");
+
+    public static AgentSettings FromCli(Cli cli, TimeSpan timeout, bool yolo, bool dryRun)
+    {
+        string agent = AgentKind.Parse(cli.Get("agent"));
+        string? explicitModel = cli.Get("model");
+        string? explicitEffort = cli.Get("effort");
+
+        string model;
+        string? effort;
+        if (agent == AgentKind.Agy)
+        {
+            model = explicitModel ?? AgentKind.DefaultAgyModel;
+            effort = explicitEffort ?? (AgentKind.HasEffortSuffix(model) ? null : AgentKind.DefaultAgyEffort);
+        }
+        else
+        {
+            model = explicitModel ?? AgentKind.DefaultClaudeModel;
+            effort = explicitEffort;
+        }
+
+        return new AgentSettings(
+            Agent: agent,
+            Model: model,
+            Effort: effort,
+            AgentsMd: !cli.Has("no-agents-md"),
+            Yolo: yolo,
+            Timeout: timeout,
+            DryRun: dryRun);
+    }
+}
 
 sealed record AgentRun(DateTimeOffset StartedAt, double WallSeconds, int ExitCode, bool TimedOut);
 
@@ -505,7 +615,7 @@ static class Agent
 {
     // Auto memory off (the env var outranks any settings file), no prompt history written, no
     // telemetry or update checks during a timed run.
-    public static readonly Dictionary<string, string?> Env = new()
+    public static readonly Dictionary<string, string?> ClaudeEnv = new()
     {
         ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1",
         ["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] = "1",
@@ -513,10 +623,48 @@ static class Agent
         ["DISABLE_AUTOUPDATER"] = "1"
     };
 
+    // Session-only settings for headless agy runs (never saved to ~/.gemini/antigravity-cli/settings.json).
+    // Terminal sandbox is disabled so `dotnet test` can connect to Docker/Testcontainers; web and MCP are denied.
+    private const string AgyAllowlistSettings =
+        """{"toolPermission":"request-review","artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false,"allowNonWorkspaceAccess":false,"permissions":{"allow":["command(regex:(?is)^(dotnet|git|docker|ls|cat|head|tail|find|grep|rg|wc|sed|cd|pwd|echo|mkdir|sort|diff|Get-ChildItem|Get-Content|Select-String)(\\s.*)?$)"],"deny":["read_url(*)","execute_url(*)","mcp(*)"]}}""";
+
+    private const string AgyYoloSettings =
+        """{"artifactReviewPolicy":"always-proceed","enableTerminalSandbox":false,"permissions":{"deny":["read_url(*)","execute_url(*)","mcp(*)"]}}""";
+
     public static async Task<AgentRun> Run(AgentSettings settings, string workspace, string prompt, string resultDir)
     {
         string transcriptPath = Path.Combine(resultDir, "transcript.jsonl");
+        (string executable, List<string> args, string stdin, Dictionary<string, string?>? env) =
+            settings.Agent == AgentKind.Agy
+                ? BuildAgyInvocation(settings, prompt)
+                : BuildClaudeInvocation(settings, prompt);
 
+        File.WriteAllText(Path.Combine(resultDir, "agent-args.txt"), string.Join(Environment.NewLine, args));
+
+        DateTimeOffset started = DateTimeOffset.Now;
+        var stopwatch = Stopwatch.StartNew();
+
+        if (settings.DryRun)
+        {
+            File.WriteAllText(transcriptPath, "");
+            return new AgentRun(started, 0, 0, false);
+        }
+
+        await using var transcript = new StreamWriter(transcriptPath, append: false, Encoding.UTF8);
+        ProcResult result = await Proc.Run(
+            executable, args, workspace,
+            stdin: stdin,
+            timeout: settings.Timeout,
+            onStdout: line => { lock (transcript) { transcript.WriteLine(line); } },
+            stderrFile: Path.Combine(resultDir, "stderr.txt"),
+            env: env);
+
+        return new AgentRun(started, stopwatch.Elapsed.TotalSeconds, result.ExitCode, result.TimedOut);
+    }
+
+    private static (string Executable, List<string> Args, string Stdin, Dictionary<string, string?>? Env) BuildClaudeInvocation(
+        AgentSettings settings, string prompt)
+    {
         List<string> args =
         [
             "-p",
@@ -525,7 +673,7 @@ static class Agent
             "--model", settings.Model,
             // Isolation: load only this workspace's project settings, so none of the user's settings, hooks,
             // plugins or permissions apply. --setting-sources is not documented to stop user-level CLAUDE.md
-            // or auto memory, so auto memory is also switched off explicitly here and in Env; run `probe`
+            // or auto memory, so auto memory is also switched off explicitly here and in ClaudeEnv; run `probe`
             // to check what a session can see.
             "--setting-sources", "project",
             "--settings", """{"autoMemoryEnabled":false}""",
@@ -551,40 +699,96 @@ static class Agent
             args.AddRange(Commands.AllowedTools);
         }
 
-        File.WriteAllText(Path.Combine(resultDir, "agent-args.txt"), string.Join(Environment.NewLine, args));
+        return ("claude", args, prompt, ClaudeEnv);
+    }
 
-        DateTimeOffset started = DateTimeOffset.Now;
-        var stopwatch = Stopwatch.StartNew();
+    private static (string Executable, List<string> Args, string Stdin, Dictionary<string, string?>? Env) BuildAgyInvocation(
+        AgentSettings settings, string prompt)
+    {
+        List<string> args =
+        [
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--model", settings.Model,
+            "--disable-slash-commands"
+        ];
 
-        if (settings.DryRun)
+        if (settings.Effort is { } effort)
         {
-            File.WriteAllText(transcriptPath, "");
-            return new AgentRun(started, 0, 0, false);
+            args.AddRange(["--effort", effort]);
         }
 
-        await using var transcript = new StreamWriter(transcriptPath, append: false, Encoding.UTF8);
-        ProcResult result = await Proc.Run(
-            "claude", args, workspace,
-            stdin: prompt,
-            timeout: settings.Timeout,
-            onStdout: line => { lock (transcript) { transcript.WriteLine(line); } },
-            stderrFile: Path.Combine(resultDir, "stderr.txt"),
-            env: Env);
+        if (settings.Yolo)
+        {
+            args.Add("--dangerously-skip-permissions");
+            args.AddRange(["--settings", AgyYoloSettings]);
+        }
+        else
+        {
+            args.AddRange(["--mode", "accept-edits", "--settings", AgyAllowlistSettings]);
+        }
 
-        return new AgentRun(started, stopwatch.Elapsed.TotalSeconds, result.ExitCode, result.TimedOut);
+        var userMessage = new JsonObject
+        {
+            ["event"] = "user",
+            ["message"] = new JsonObject
+            {
+                ["content"] = prompt
+            }
+        };
+
+        return ("agy", args, userMessage.ToJsonString() + "\n", null);
+    }
+}
+
+sealed record CleanupResult(string? ConversationId, bool Attempted, bool Succeeded, int ExitCode, string? Error)
+{
+    public static readonly CleanupResult None = new(null, Attempted: false, Succeeded: true, ExitCode: 0, Error: null);
+
+    public JsonObject ToJson() => new()
+    {
+        ["conversationId"] = ConversationId,
+        ["attempted"] = Attempted,
+        ["succeeded"] = Succeeded,
+        ["exitCode"] = ExitCode,
+        ["error"] = Error
+    };
+}
+
+static class AgyCleanup
+{
+    public static async Task<CleanupResult> CleanConversation(string? conversationId, string cwd)
+    {
+        if (string.IsNullOrWhiteSpace(conversationId))
+        {
+            return CleanupResult.None;
+        }
+
+        ProcResult result = await Proc.Run("agy", ["conversations", "clean", "-y", conversationId], cwd, quiet: true);
+        if (result.ExitCode == 0)
+        {
+            return new CleanupResult(conversationId, Attempted: true, Succeeded: true, ExitCode: 0, Error: null);
+        }
+
+        string error = string.IsNullOrWhiteSpace(result.Output)
+            ? $"exit code {result.ExitCode}"
+            : result.Output.Trim();
+        return new CleanupResult(conversationId, Attempted: true, Succeeded: false, ExitCode: result.ExitCode, Error: error);
     }
 }
 
 /// <summary>Everything we learn from the stream-json transcript.</summary>
 sealed class Transcript
 {
-    public double CostUsd { get; private set; }
+    public double? CostUsd { get; private set; }
     public long DurationMs { get; private set; }
     public long DurationApiMs { get; private set; }
     public int NumTurns { get; private set; }
     public bool IsError { get; private set; }
     public string? Subtype { get; private set; }
     public string? SessionModel { get; private set; }
+    public string? ConversationId { get; private set; }
+    public string? ResultText { get; private set; }
     public JsonObject? Init { get; private set; }
     public long InputTokens { get; private set; }
     public long OutputTokens { get; private set; }
@@ -597,6 +801,7 @@ sealed class Transcript
     public JsonObject? ModelUsage { get; private set; }
     public Dictionary<string, int> ToolCalls { get; } = [];
     public int SubagentToolCalls { get; private set; }
+    public int SubagentSpawns { get; private set; }
     public HashSet<string> FilesRead { get; } = new(StringComparer.OrdinalIgnoreCase);
     public int ReadCalls { get; private set; }
     public int ShellReadCalls { get; private set; }
@@ -617,7 +822,12 @@ sealed class Transcript
         }
 
         HashSet<string> seenMessages = [];
+        HashSet<int> seenAgySteps = [];
         long resultInput = 0, resultOutput = 0, resultCacheRead = 0, resultCacheCreation = 0;
+        long agyStepInput = 0, agyStepOutput = 0, agyStepCacheRead = 0;
+        double agyApiSeconds = 0;
+        bool isAgy = false;
+        bool hasAgyResult = false;
 
         foreach (string line in File.ReadLines(path))
         {
@@ -636,32 +846,127 @@ sealed class Transcript
                 continue;
             }
 
-            switch (e?["type"]?.GetValue<string>())
+            if (e?["type"]?.GetValue<string>() is { } type)
             {
-                case "system" when e["subtype"]?.GetValue<string>() == "init":
-                    // What the session started with: resolved model, tools, MCP servers, skills, plugins.
-                    t.Init = e.DeepClone().AsObject();
-                    t.SessionModel = e["model"]?.GetValue<string>();
-                    break;
+                switch (type)
+                {
+                    case "system" when e["subtype"]?.GetValue<string>() == "init":
+                        // What the session started with: resolved model, tools, MCP servers, skills, plugins.
+                        t.Init = e.DeepClone().AsObject();
+                        t.SessionModel = e["model"]?.GetValue<string>();
+                        break;
 
-                case "assistant":
-                    t.OnAssistant(e, seenMessages, workspace);
-                    break;
+                    case "assistant":
+                        t.OnAssistant(e, seenMessages, workspace);
+                        break;
 
-                case "result":
-                    t.CostUsd = e["total_cost_usd"]?.GetValue<double>() ?? 0;
-                    t.DurationMs = e["duration_ms"]?.GetValue<long>() ?? 0;
-                    t.DurationApiMs = e["duration_api_ms"]?.GetValue<long>() ?? 0;
-                    t.NumTurns = e["num_turns"]?.GetValue<int>() ?? 0;
-                    t.IsError = e["is_error"]?.GetValue<bool>() ?? false;
-                    t.Subtype = e["subtype"]?.GetValue<string>();
-                    t.PermissionDenials = e["permission_denials"]?.AsArray().Count ?? 0;
-                    t.ModelUsage = e["modelUsage"]?.DeepClone().AsObject();
-                    resultInput = Long(e["usage"]?["input_tokens"]);
-                    resultOutput = Long(e["usage"]?["output_tokens"]);
-                    resultCacheRead = Long(e["usage"]?["cache_read_input_tokens"]);
-                    resultCacheCreation = Long(e["usage"]?["cache_creation_input_tokens"]);
-                    break;
+                    case "result":
+                        t.CostUsd = NullableDouble(e["total_cost_usd"]);
+                        t.DurationMs = e["duration_ms"]?.GetValue<long>() ?? 0;
+                        t.DurationApiMs = e["duration_api_ms"]?.GetValue<long>() ?? 0;
+                        t.NumTurns = e["num_turns"]?.GetValue<int>() ?? 0;
+                        t.IsError = e["is_error"]?.GetValue<bool>() ?? false;
+                        t.Subtype = e["subtype"]?.GetValue<string>();
+                        t.ResultText = e["result"]?.ToString();
+                        t.PermissionDenials = e["permission_denials"]?.AsArray().Count ?? 0;
+                        t.ModelUsage = e["modelUsage"]?.DeepClone().AsObject();
+                        resultInput = Long(e["usage"]?["input_tokens"]);
+                        resultOutput = Long(e["usage"]?["output_tokens"]);
+                        resultCacheRead = Long(e["usage"]?["cache_read_input_tokens"]);
+                        resultCacheCreation = Long(e["usage"]?["cache_creation_input_tokens"]);
+                        break;
+                }
+            }
+            else if (e?["event"]?.GetValue<string>() is { } ev)
+            {
+                isAgy = true;
+                switch (ev)
+                {
+                    case "init":
+                        t.ConversationId = e["conversation_id"]?.GetValue<string>();
+                        if (e["init"] is JsonObject initObj)
+                        {
+                            t.Init = initObj.DeepClone().AsObject();
+                            t.SessionModel = initObj["model"]?.GetValue<string>();
+                        }
+
+                        break;
+
+                    case "step_update":
+                        if (e["step_update"] is { } u)
+                        {
+                            string? state = u["state"]?.GetValue<string>();
+                            string? stepType = u["step_type"]?.GetValue<string>();
+                            int stepIndex = (int)Long(u["step_index"]);
+                            if (state == "ACTIVE" || !seenAgySteps.Add(stepIndex))
+                            {
+                                break;
+                            }
+
+                            bool hasSubagentInfo = u["subagent_info"]?["subagents"] is JsonArray;
+                            if (u["subagent_info"]?["subagents"] is JsonArray subs)
+                            {
+                                t.SubagentSpawns += subs.Count;
+                            }
+
+                            if (stepType == "agent_response")
+                            {
+                                t.AssistantMessages++;
+                                agyApiSeconds += Double(u["duration_seconds"]);
+                                JsonNode? usage = u["usage"];
+                                long input = Long(usage?["input_tokens"]);
+                                long output = Long(usage?["output_tokens"]);
+                                long cacheRead = Long(usage?["cache_read_tokens"]);
+                                agyStepInput += input;
+                                agyStepOutput += output;
+                                agyStepCacheRead += cacheRead;
+                                t.PeakContextTokens = Math.Max(t.PeakContextTokens, input + cacheRead);
+                            }
+                            else if (stepType == "tool")
+                            {
+                                JsonNode? toolInfo = u["tool_info"];
+                                string name = u["tool_name"]?.GetValue<string>() ?? toolInfo?["name"]?.GetValue<string>() ?? "?";
+                                t.RecordToolCall(name, toolInfo?["parameters"], workspace, subagent: false, hasSubagentInfo: hasSubagentInfo);
+                            }
+                        }
+
+                        break;
+
+                    case "result":
+                        if (e["result"] is { } r)
+                        {
+                            hasAgyResult = true;
+                            t.ConversationId ??= r["conversation_id"]?.GetValue<string>();
+                            string? status = r["status"]?.GetValue<string>();
+                            t.Subtype = status;
+                            t.IsError = !string.Equals(status, "SUCCESS", StringComparison.OrdinalIgnoreCase);
+                            t.ResultText = r["response"]?.ToString();
+                            t.CostUsd = NullableDouble(r["total_cost_usd"] ?? r["cost_usd"]);
+                            t.DurationMs = (long)Math.Round(Double(r["duration_seconds"]) * 1000.0);
+                            t.NumTurns = t.AssistantMessages > 0 ? t.AssistantMessages : (int)Long(r["num_turns"]);
+                            t.PermissionDenials = r["denied_actions"]?.AsArray().Count ?? 0;
+                            JsonNode? usage = r["usage"];
+                            resultInput = Long(usage?["input_tokens"]);
+                            resultOutput = Long(usage?["output_tokens"]);
+                            resultCacheRead = Long(usage?["cache_read_tokens"]);
+                            resultCacheCreation = Long(usage?["cache_creation_tokens"]);
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        if (isAgy)
+        {
+            long apiMs = (long)Math.Round(agyApiSeconds * 1000.0);
+            t.DurationApiMs = t.DurationMs > 0 ? Math.Min(t.DurationMs, apiMs) : apiMs;
+            if (!hasAgyResult)
+            {
+                t.NumTurns = t.AssistantMessages;
+                resultInput = agyStepInput;
+                resultOutput = agyStepOutput;
+                resultCacheRead = agyStepCacheRead;
             }
         }
 
@@ -715,46 +1020,74 @@ sealed class Transcript
             }
 
             string name = block["name"]?.GetValue<string>() ?? "?";
-            JsonNode? input = block["input"];
-            ToolCalls[name] = ToolCalls.GetValueOrDefault(name) + 1;
-            if (subagent)
-            {
-                SubagentToolCalls++;
-            }
+            RecordToolCall(name, block["input"], workspace, subagent);
+        }
+    }
 
-            switch (name)
-            {
-                case "Read":
-                    ReadCalls++;
-                    FilesRead.Add(Relative(input?["file_path"]?.GetValue<string>(), workspace));
-                    break;
-                case "Edit" or "Write" or "MultiEdit" or "NotebookEdit":
-                    EditCalls++;
-                    FilesEdited.Add(Relative(input?["file_path"]?.GetValue<string>(), workspace));
-                    break;
-                case "Grep" or "Glob" or "LS":
-                    SearchCalls++;
-                    break;
-                case "Bash" or "PowerShell":
-                    ShellCalls++;
-                    string command = input?["command"]?.GetValue<string>() ?? "";
-                    if (command.Contains("dotnet build", StringComparison.OrdinalIgnoreCase)) BuildCommands++;
-                    if (command.Contains("dotnet test", StringComparison.OrdinalIgnoreCase)) TestCommands++;
-                    if (command.Contains("migrations add", StringComparison.OrdinalIgnoreCase)) MigrationCommands++;
-                    List<string> shellReads = ShellReads.Files(command, workspace);
-                    if (shellReads.Count > 0)
+    private void RecordToolCall(string name, JsonNode? input, string workspace, bool subagent, bool hasSubagentInfo = false)
+    {
+        ToolCalls[name] = ToolCalls.GetValueOrDefault(name) + 1;
+        if (subagent)
+        {
+            SubagentToolCalls++;
+        }
+        else if (!hasSubagentInfo && name is "Task" or "Agent" or "invoke_subagent" or "browser_subagent")
+        {
+            SubagentSpawns++;
+        }
+
+        switch (name)
+        {
+            case "Read" or "read_file" or "view_file" or "view_file_outline" or "view_code_item":
+                ReadCalls++;
+                FilesRead.Add(Relative(Str(input, "file_path", "Path", "AbsolutePath"), workspace));
+                break;
+            case "Edit" or "Write" or "MultiEdit" or "NotebookEdit"
+                or "edit_file" or "write_file" or "write_to_file"
+                or "replace_file_content" or "multi_replace_file_content" or "sed_file" or "notebook_edit":
+                EditCalls++;
+                FilesEdited.Add(Relative(Str(input, "file_path", "Path", "TargetFile"), workspace));
+                break;
+            case "Grep" or "Glob" or "LS" or "grep_search" or "find_by_name" or "list_dir":
+                SearchCalls++;
+                break;
+            case "Bash" or "PowerShell" or "run_command":
+                ShellCalls++;
+                string command = Str(input, "command", "CommandLine") ?? "";
+                if (command.Contains("dotnet build", StringComparison.OrdinalIgnoreCase)) BuildCommands++;
+                if (command.Contains("dotnet test", StringComparison.OrdinalIgnoreCase)) TestCommands++;
+                if (command.Contains("migrations add", StringComparison.OrdinalIgnoreCase)) MigrationCommands++;
+                List<string> shellReads = ShellReads.Files(command, workspace);
+                if (shellReads.Count > 0)
+                {
+                    // `cat a.cs b.cs` or `tail -n +1 src/Domain/Bookings/*.cs`: navigation done through the shell.
+                    ShellReadCalls++;
+                    foreach (string file in shellReads)
                     {
-                        // `cat a.cs b.cs` or `tail -n +1 src/Domain/Bookings/*.cs`: navigation done through the shell.
-                        ShellReadCalls++;
-                        foreach (string file in shellReads)
-                        {
-                            FilesRead.Add(Relative(file, workspace));
-                        }
+                        FilesRead.Add(Relative(file, workspace));
                     }
+                }
 
-                    break;
+                break;
+        }
+    }
+
+    private static string? Str(JsonNode? obj, params string[] keys)
+    {
+        if (obj is null)
+        {
+            return null;
+        }
+
+        foreach (string key in keys)
+        {
+            if (obj[key] is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrEmpty(s))
+            {
+                return s;
             }
         }
+
+        return null;
     }
 
     private static string Relative(string? path, string workspace)
@@ -771,9 +1104,13 @@ sealed class Transcript
 
     private static long Long(JsonNode? node) => node is JsonValue v && v.TryGetValue(out long l) ? l : 0;
 
+    private static double Double(JsonNode? node) => node is JsonValue v && v.TryGetValue(out double d) ? d : 0;
+
+    private static double? NullableDouble(JsonNode? node) => node is JsonValue v && v.TryGetValue(out double d) ? d : null;
+
     public JsonObject ToJson() => new()
     {
-        ["costUsd"] = Math.Round(CostUsd, 4),
+        ["costUsd"] = CostUsd is { } cost ? Math.Round(cost, 4) : null,
         ["durationMs"] = DurationMs,
         ["durationApiMs"] = DurationApiMs,
         ["toolTimeMs"] = Math.Max(0, DurationMs - DurationApiMs),
@@ -797,6 +1134,7 @@ sealed class Transcript
             ["calls"] = ToolCalls.Values.Sum(),
             ["byName"] = new JsonObject(ToolCalls.OrderByDescending(kv => kv.Value).Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
             ["subagentCalls"] = SubagentToolCalls,
+            ["subagentSpawns"] = SubagentSpawns,
             ["readCalls"] = ReadCalls + ShellReadCalls,
             ["readToolCalls"] = ReadCalls,
             ["shellReadCalls"] = ShellReadCalls,
@@ -1015,7 +1353,7 @@ static class ShellReads
 // slug is the working directory with every non-alphanumeric character replaced by '-'. Each workspace has
 // a unique path, so no run can read another run's folder. This audit proves it: it records whatever the
 // session left behind, keeps a copy with the run's results and deletes the folder, so ~/.claude stays clean.
-sealed record MemoryAudit(string ProjectDir, List<string> Files)
+sealed record MemoryAudit(string ProjectDir, List<string> Files, CleanupResult? ConversationCleanup = null)
 {
     public static MemoryAudit CheckAndClean(string workspace, string resultDir)
     {
@@ -1039,13 +1377,23 @@ sealed record MemoryAudit(string ProjectDir, List<string> Files)
         return new MemoryAudit(projectDir, files);
     }
 
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
     {
-        ["projectDir"] = ProjectDir,
-        ["files"] = Files.Count,
-        ["memoryFiles"] = Files.Count(f => f.StartsWith("memory/", StringComparison.Ordinal)),
-        ["paths"] = new JsonArray([.. Files.Select(f => (JsonNode?)JsonValue.Create(f))])
-    };
+        var obj = new JsonObject
+        {
+            ["projectDir"] = ProjectDir,
+            ["files"] = Files.Count,
+            ["memoryFiles"] = Files.Count(f => f.StartsWith("memory/", StringComparison.Ordinal)),
+            ["paths"] = new JsonArray([.. Files.Select(f => (JsonNode?)JsonValue.Create(f))])
+        };
+
+        if (ConversationCleanup is { } cleanup)
+        {
+            obj["conversationCleanup"] = cleanup.ToJson();
+        }
+
+        return obj;
+    }
 }
 
 sealed record Grade(
@@ -1136,42 +1484,55 @@ static class Grader
 // ------------------------------------------------------------------------------------------------
 
 sealed record RunRow(
-    string RunId, string Task, string Arch, int Run, string Model, bool AgentsMd, bool Correct,
+    string RunId, string Task, string Arch, int Run, string Agent, string Model, string Effort, bool AgentsMd, bool Correct,
     int TaskPassed, int TaskTotal, int BaselinePassed, int BaselineTotal,
-    double Cost, long TotalTokens, long OutputTokens, long CacheReadTokens, long FreshInputTokens, long PeakContext,
+    double? Cost, long TotalTokens, long OutputTokens, long CacheReadTokens, long FreshInputTokens, long PeakContext,
     double WallSeconds, double ApiSeconds, double ToolSeconds, int Turns, int ToolCalls,
     int ReadCalls, int FilesRead, int SearchCalls, int EditCalls, int FilesEdited, int ShellCalls, int Builds, int Tests,
-    int DiffFiles, int DiffSourceFiles, int DiffAdded, int DiffRemoved, int PermissionDenials, bool TimedOut, int MemoryFiles)
+    int DiffFiles, int DiffSourceFiles, int DiffAdded, int DiffRemoved, int PermissionDenials, bool TimedOut, int MemoryFiles, bool CleanupFailed)
 {
+    public string ConfigLabel => string.IsNullOrEmpty(Effort)
+        ? $"{Agent} / {Model}"
+        : $"{Agent} / {Model} (effort: {Effort})";
+
     public static RunRow From(JsonNode r)
     {
-        JsonNode c = r["claude"]!;
+        JsonNode c = r["transcript"] ?? r["agy"] ?? r["claude"]!;
         JsonNode tk = c["tokens"]!;
         JsonNode tools = c["tools"]!;
         JsonNode d = r["diff"]!;
         JsonNode g = r["grade"]!;
+        string agent = S(r["agent"]);
+        if (string.IsNullOrEmpty(agent))
+        {
+            agent = r["agy"] is not null ? AgentKind.Agy : AgentKind.Claude;
+        }
+
+        JsonNode? cleanup = r["memory"]?["conversationCleanup"];
+        bool cleanupFailed = cleanup is not null && B(cleanup["attempted"]) && !B(cleanup["succeeded"]);
 
         return new RunRow(
-            S(r["runId"]), S(r["task"]), S(r["arch"]), I(r["run"]), S(r["model"]), B(r["agentsMd"]), B(g["correct"]),
+            S(r["runId"]), S(r["task"]), S(r["arch"]), I(r["run"]), agent, S(r["model"]), S(r["effort"]), B(r["agentsMd"]), B(g["correct"]),
             I(g["taskPassed"]), I(g["taskTotal"]), I(g["baselinePassed"]), I(g["baselineTotal"]),
-            D(c["costUsd"]), L(tk["total"]), L(tk["output"]), L(tk["cacheRead"]), L(tk["input"]) + L(tk["cacheCreation"]), L(tk["peakContext"]),
+            ND(c["costUsd"]), L(tk["total"]), L(tk["output"]), L(tk["cacheRead"]), L(tk["input"]) + L(tk["cacheCreation"]), L(tk["peakContext"]),
             D(r["wallSeconds"]), L(c["durationApiMs"]) / 1000.0, L(c["toolTimeMs"]) / 1000.0, I(c["numTurns"]), I(tools["calls"]),
             I(tools["readCalls"]), I(tools["distinctFilesRead"]), I(tools["searchCalls"]), I(tools["editCalls"]), I(tools["distinctFilesEdited"]),
             I(tools["shellCalls"]), I(tools["buildCommands"]), I(tools["testCommands"]),
             I(d["files"]), I(d["sourceFiles"]), I(d["added"]), I(d["removed"]), I(c["permissionDenials"]), B(r["timedOut"]),
-            I(r["memory"]?["files"]));
+            I(r["memory"]?["files"]), cleanupFailed);
 
         static string S(JsonNode? n) => n?.ToString() ?? "";
         static int I(JsonNode? n) => n is null ? 0 : (int)n.GetValue<double>();
         static long L(JsonNode? n) => n is null ? 0 : (long)n.GetValue<double>();
         static double D(JsonNode? n) => n?.GetValue<double>() ?? 0;
+        static double? ND(JsonNode? n) => n is JsonValue v && v.TryGetValue(out double val) ? val : null;
         static bool B(JsonNode? n) => n?.GetValue<bool>() ?? false;
     }
 }
 
 static class ReportWriter
 {
-    private sealed record Metric(string Name, Func<RunRow, double> Value, string Format, bool LowerIsBetter = true);
+    private sealed record Metric(string Name, Func<RunRow, double?> Value, string Format, bool LowerIsBetter = true);
 
     private static readonly Metric[] Metrics =
     [
@@ -1196,16 +1557,55 @@ static class ReportWriter
         new("Test commands", r => r.Tests, "F0")
     ];
 
-    public static string Markdown(List<RunRow> rows, string scope)
+    public static string Markdown(List<RunRow> rows, string scope, bool combineConfigs = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine(CultureInfo.InvariantCulture, $"# CA vs VSA agent benchmark: {scope}");
         sb.AppendLine();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"{rows.Count} runs · models: {string.Join(", ", rows.Select(r => r.Model).Distinct())} · medians unless noted");
-        sb.AppendLine();
 
+        List<IGrouping<(string Agent, string Model, string Effort), RunRow>> configs =
+        [
+            .. rows.GroupBy(r => (r.Agent, r.Model, r.Effort))
+                .OrderBy(g => g.Key.Agent, StringComparer.Ordinal)
+                .ThenBy(g => g.Key.Model, StringComparer.Ordinal)
+                .ThenBy(g => g.Key.Effort, StringComparer.Ordinal)
+        ];
+
+        if (combineConfigs || configs.Count <= 1)
+        {
+            string summary = configs.Count == 1
+                ? $"{rows.Count} runs · {configs[0].First().ConfigLabel} · medians unless noted"
+                : $"{rows.Count} runs · combined across {configs.Count} configurations ({string.Join(", ", configs.Select(c => c.First().ConfigLabel))}) · medians unless noted";
+            sb.AppendLine(summary);
+            sb.AppendLine();
+            AppendSection(sb, rows, headingPrefix: "##");
+        }
+        else
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture,
+                $"{rows.Count} runs · {configs.Count} configurations · medians unless noted");
+            sb.AppendLine();
+            sb.AppendLine("Configurations are reported separately so different agents, models, or effort levels are not mixed. Pass `--combine` to aggregate across configurations.");
+
+            foreach (var config in configs)
+            {
+                List<RunRow> configRows = [.. config];
+                sb.AppendLine();
+                sb.AppendLine(CultureInfo.InvariantCulture, $"## {configRows[0].ConfigLabel}");
+                sb.AppendLine();
+                sb.AppendLine(CultureInfo.InvariantCulture, $"{configRows.Count} runs · medians unless noted");
+                sb.AppendLine();
+                AppendSection(sb, configRows, headingPrefix: "###");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendSection(StringBuilder sb, List<RunRow> rows, string headingPrefix)
+    {
         // Headline: per task, CA vs VSA side by side on the metrics that matter most.
-        sb.AppendLine("## Headline");
+        sb.AppendLine($"{headingPrefix} Headline");
         sb.AppendLine();
         sb.AppendLine("| Task | Arch | Runs | Correct | Cost ($) | Total tokens | Output tokens | Peak context | Wall time (s) | Turns | Files read | Files changed |");
         sb.AppendLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
@@ -1214,9 +1614,9 @@ static class ReportWriter
             List<RunRow> g = [.. group];
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"| {group.Key.Task} | {group.Key.Arch} | {g.Count} | {g.Count(r => r.Correct)}/{g.Count} | " +
-                $"{Median(g, r => r.Cost):F2} | {Median(g, r => r.TotalTokens):N0} | {Median(g, r => r.OutputTokens):N0} | " +
-                $"{Median(g, r => r.PeakContext):N0} | {Median(g, r => r.WallSeconds):F0} | {Median(g, r => r.Turns):F0} | " +
-                $"{Median(g, r => r.FilesRead):F0} | {Median(g, r => r.DiffSourceFiles):F0} |");
+                $"{Format(Median(g, r => r.Cost), "F2")} | {Format(Median(g, r => r.TotalTokens), "N0")} | {Format(Median(g, r => r.OutputTokens), "N0")} | " +
+                $"{Format(Median(g, r => r.PeakContext), "N0")} | {Format(Median(g, r => r.WallSeconds), "F0")} | {Format(Median(g, r => r.Turns), "F0")} | " +
+                $"{Format(Median(g, r => r.FilesRead), "F0")} | {Format(Median(g, r => r.DiffSourceFiles), "F0")} |");
         }
 
         // VSA relative to CA, per task and overall.
@@ -1224,29 +1624,35 @@ static class ReportWriter
         if (arches.Contains("ca") && arches.Contains("vsa"))
         {
             sb.AppendLine();
-            sb.AppendLine("## VSA vs CA (ratio of medians; < 1.00 means VSA used less)");
+            sb.AppendLine($"{headingPrefix} VSA vs CA (ratio of medians; < 1.00 means VSA used less)");
             sb.AppendLine();
             string[] tasks = [.. rows.Select(r => r.Task).Distinct().Order()];
             sb.AppendLine("| Metric | " + string.Join(" | ", tasks) + " | All tasks (sum of medians) |");
             sb.AppendLine("| --- |" + string.Concat(Enumerable.Repeat(" ---: |", tasks.Length + 1)));
             foreach (Metric m in Metrics)
             {
-                var cells = tasks.Select(t => Ratio(
-                    Median(rows.Where(r => r.Task == t && r.Arch == "vsa"), m.Value),
-                    Median(rows.Where(r => r.Task == t && r.Arch == "ca"), m.Value)));
-                double vsaSum = tasks.Sum(t => Median(rows.Where(r => r.Task == t && r.Arch == "vsa"), m.Value));
-                double caSum = tasks.Sum(t => Median(rows.Where(r => r.Task == t && r.Arch == "ca"), m.Value));
+                List<(double? Vsa, double? Ca)> perTask =
+                [
+                    .. tasks.Select(t => (
+                        Vsa: Median(rows.Where(r => r.Task == t && r.Arch == "vsa"), m.Value),
+                        Ca: Median(rows.Where(r => r.Task == t && r.Arch == "ca"), m.Value)))
+                ];
+                var cells = perTask.Select(p => Ratio(p.Vsa, p.Ca));
+                List<(double Vsa, double Ca)> paired = [.. perTask.Where(p => p.Vsa.HasValue && p.Ca.HasValue).Select(p => (p.Vsa!.Value, p.Ca!.Value))];
+                double? vsaSum = paired.Count > 0 ? paired.Sum(p => p.Vsa) : null;
+                double? caSum = paired.Count > 0 ? paired.Sum(p => p.Ca) : null;
                 sb.AppendLine($"| {m.Name} | {string.Join(" | ", cells)} | {Ratio(vsaSum, caSum)} |");
             }
         }
 
         // Full detail: median (min–max) for every metric.
         sb.AppendLine();
-        sb.AppendLine("## Detail: median (min–max)");
+        sb.AppendLine($"{headingPrefix} Detail: median (min–max)");
+        string taskHeading = headingPrefix + "#";
         foreach (var task in rows.GroupBy(r => r.Task).OrderBy(g => g.Key))
         {
             sb.AppendLine();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"### {task.Key}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"{taskHeading} {task.Key}");
             sb.AppendLine();
             string[] taskArches = [.. task.Select(r => r.Arch).Distinct().Order()];
             sb.AppendLine("| Metric | " + string.Join(" | ", taskArches) + " |");
@@ -1255,9 +1661,14 @@ static class ReportWriter
             {
                 var cells = taskArches.Select(a =>
                 {
-                    List<RunRow> g = [.. task.Where(r => r.Arch == a)];
+                    double[] values = [.. task.Where(r => r.Arch == a).Select(m.Value).Where(v => v.HasValue).Select(v => v!.Value)];
+                    if (values.Length == 0)
+                    {
+                        return "N/A";
+                    }
+
                     string F(double v) => v.ToString(m.Format, CultureInfo.InvariantCulture);
-                    return g.Count == 1 ? F(m.Value(g[0])) : $"{F(Median(g, m.Value))} ({F(g.Min(m.Value))}–{F(g.Max(m.Value))})";
+                    return values.Length == 1 ? F(values[0]) : $"{F(MedianOf(values))} ({F(values.Min())}–{F(values.Max())})";
                 });
                 sb.AppendLine($"| {m.Name} | {string.Join(" | ", cells)} |");
             }
@@ -1284,15 +1695,21 @@ static class ReportWriter
                 sb.AppendLine("Note: these sessions wrote Claude Code project state (memory or session files); see claude-project/ in each run folder: " +
                               string.Join(", ", leftovers.Select(r => $"{r.Arch}-{r.Run} ({r.MemoryFiles} files)")));
             }
-        }
 
-        return sb.ToString();
+            List<RunRow> cleanupFailures = [.. task.Where(r => r.CleanupFailed)];
+            if (cleanupFailures.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("Note: Antigravity conversation cleanup failed for these sessions (saved state may remain in `~/.gemini/antigravity-cli`): " +
+                              string.Join(", ", cleanupFailures.Select(r => $"{r.Arch}-{r.Run}")));
+            }
+        }
     }
 
     public static string Csv(List<RunRow> rows)
     {
         var sb = new StringBuilder();
-        var props = typeof(RunRow).GetProperties();
+        var props = typeof(RunRow).GetProperties().Where(p => p.Name != nameof(RunRow.ConfigLabel)).ToArray();
         sb.AppendLine(string.Join(',', props.Select(p => p.Name)));
         foreach (RunRow row in rows)
         {
@@ -1302,20 +1719,31 @@ static class ReportWriter
         return sb.ToString();
     }
 
-    private static double Median(IEnumerable<RunRow> rows, Func<RunRow, double> value)
+    private static double? Median(IEnumerable<RunRow> rows, Func<RunRow, double?> value)
     {
-        double[] sorted = [.. rows.Select(value).Order()];
-        if (sorted.Length == 0)
-        {
-            return double.NaN;
-        }
+        double[] values = [.. rows.Select(value).Where(v => v.HasValue).Select(v => v!.Value)];
+        return values.Length == 0 ? null : MedianOf(values);
+    }
 
+    private static double MedianOf(double[] values)
+    {
+        double[] sorted = [.. values.Order()];
         int mid = sorted.Length / 2;
         return sorted.Length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     }
 
-    private static string Ratio(double vsa, double ca) =>
-        double.IsNaN(vsa) || double.IsNaN(ca) || ca == 0 ? "–" : (vsa / ca).ToString("F2", CultureInfo.InvariantCulture);
+    private static string Format(double? value, string format) =>
+        value is { } v ? v.ToString(format, CultureInfo.InvariantCulture) : "N/A";
+
+    private static string Ratio(double? vsa, double? ca)
+    {
+        if (vsa is null || ca is null)
+        {
+            return "N/A";
+        }
+
+        return ca.Value == 0 ? "–" : (vsa.Value / ca.Value).ToString("F2", CultureInfo.InvariantCulture);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1566,4 +1994,162 @@ static class Fs
 static class Json
 {
     public static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+}
+
+static class SelfTests
+{
+    public static int Run(Bench bench)
+    {
+        string fixtures = Path.Combine(bench.Root, "harness", "fixtures");
+        int passed = 0;
+
+        TestClaudeFixture(Path.Combine(fixtures, "claude-transcript.jsonl"));
+        passed++;
+
+        TestAgyFixture(Path.Combine(fixtures, "agy-transcript.jsonl"));
+        passed++;
+
+        TestAgentSettingsDefaults();
+        passed++;
+
+        TestMissingCostAndReportSeparation();
+        passed++;
+
+        TestCleanupAuditSerialization();
+        passed++;
+
+        Console.WriteLine($"All {passed} harness self-tests passed.");
+        return 0;
+    }
+
+    private static void TestClaudeFixture(string path)
+    {
+        Transcript t = Transcript.Parse(path, "/workspace");
+        AssertEqual("claude-opus-5-5", t.SessionModel, "claude sessionModel");
+        AssertEqual(0.42, t.CostUsd, "claude costUsd");
+        AssertEqual(3, t.NumTurns, "claude numTurns");
+        AssertEqual(2, t.AssistantMessages, "claude assistantMessages");
+        AssertEqual(9000L, t.PeakContextTokens, "claude peakContext");
+        AssertEqual(2700L, t.InputTokens, "claude inputTokens");
+        AssertEqual(950L, t.OutputTokens, "claude outputTokens");
+        AssertEqual(12500L, t.CacheReadTokens, "claude cacheReadTokens");
+        AssertEqual(2300L, t.CacheCreationTokens, "claude cacheCreationTokens");
+        AssertEqual(2, t.ReadCalls, "claude readCalls");
+        AssertEqual(1, t.EditCalls, "claude editCalls");
+        AssertEqual(1, t.SearchCalls, "claude searchCalls");
+        AssertEqual(1, t.ShellCalls, "claude shellCalls");
+        AssertEqual(1, t.BuildCommands, "claude buildCommands");
+        AssertEqual(1, t.TestCommands, "claude testCommands");
+        AssertEqual(1, t.SubagentSpawns, "claude subagentSpawns");
+        AssertEqual(2, t.SubagentToolCalls, "claude subagentToolCalls");
+        AssertEqual(0, t.PermissionDenials, "claude permissionDenials");
+        AssertEqual("Done.", t.ResultText, "claude resultText");
+        Assert(t.ToJson()["costUsd"] is JsonValue, "claude serialized costUsd should be numeric");
+    }
+
+    private static void TestAgyFixture(string path)
+    {
+        Transcript t = Transcript.Parse(path, "/workspace");
+        AssertEqual("11111111-2222-3333-4444-555555555555", t.ConversationId, "agy conversationId");
+        AssertEqual("gemini-4-neon", t.SessionModel, "agy sessionModel");
+        Assert(t.CostUsd is null, "agy missing costUsd must be null, not 0");
+        Assert(t.ToJson()["costUsd"] is null, "agy serialized costUsd must be null");
+        AssertEqual(2, t.NumTurns, "agy numTurns");
+        AssertEqual(2, t.AssistantMessages, "agy assistantMessages");
+        AssertEqual(11700L, t.PeakContextTokens, "agy peakContext");
+        AssertEqual(11500L, t.InputTokens, "agy inputTokens");
+        AssertEqual(420L, t.OutputTokens, "agy outputTokens");
+        AssertEqual(10200L, t.CacheReadTokens, "agy cacheReadTokens");
+        AssertEqual(11000L, t.DurationMs, "agy durationMs");
+        AssertEqual(7000L, t.DurationApiMs, "agy durationApiMs");
+        AssertEqual(1, t.ReadCalls, "agy readCalls (ACTIVE+DONE deduplicated)");
+        AssertEqual(1, t.EditCalls, "agy editCalls");
+        AssertEqual(2, t.ShellCalls, "agy shellCalls (DONE + ERROR)");
+        AssertEqual(1, t.BuildCommands, "agy buildCommands");
+        AssertEqual(0, t.TestCommands, "agy testCommands");
+        AssertEqual(1, t.PermissionDenials, "agy permissionDenials");
+        AssertEqual(2, t.SubagentSpawns, "agy subagentSpawns");
+        AssertEqual(0, t.SubagentToolCalls, "agy subagentToolCalls must not count spawns as tool calls");
+        AssertEqual("Fixed.\n", t.ResultText, "agy resultText");
+    }
+
+    private static void TestAgentSettingsDefaults()
+    {
+        AgentSettings claude = AgentSettings.FromCli(Cli.Parse(["run", "--task", "T03"]), TimeSpan.FromMinutes(30), false, false);
+        AssertEqual("claude", claude.Agent, "default agent");
+        AssertEqual("sonnet", claude.Model, "default claude model");
+        Assert(claude.Effort is null, "default claude effort should be null");
+
+        AgentSettings agy = AgentSettings.FromCli(Cli.Parse(["run", "--task", "T03", "--agent", "agy"]), TimeSpan.FromMinutes(30), false, false);
+        AssertEqual("agy", agy.Agent, "agy agent");
+        AssertEqual("gemini-4-neon", agy.Model, "default agy model");
+        AssertEqual("high", agy.Effort, "default agy effort");
+
+        AgentSettings agySuffixed = AgentSettings.FromCli(Cli.Parse(["run", "--task", "T03", "--agent", "agy", "--model", "gemini-4-neon-xhigh"]), TimeSpan.FromMinutes(30), false, false);
+        AssertEqual("gemini-4-neon-xhigh", agySuffixed.Model, "suffixed agy model");
+        Assert(agySuffixed.Effort is null, "suffixed agy model should not add conflicting default effort");
+    }
+
+    private static void TestMissingCostAndReportSeparation()
+    {
+        RunRow agyCa = MakeRow("r1", "T03", "ca", 1, "agy", "gemini-4-neon", "high", cost: null, tokens: 500_000, cleanupFailed: true);
+        RunRow agyVsa = MakeRow("r1", "T03", "vsa", 1, "agy", "gemini-4-neon", "high", cost: null, tokens: 400_000);
+        RunRow claudeCa = MakeRow("r2", "T03", "ca", 1, "claude", "claude-opus-5-5", "high", cost: 0.50, tokens: 200_000);
+        RunRow claudeVsa = MakeRow("r2", "T03", "vsa", 1, "claude", "claude-opus-5-5", "high", cost: 0.40, tokens: 180_000);
+
+        string agyOnly = ReportWriter.Markdown([agyCa, agyVsa], "agy-only");
+        Assert(agyOnly.Contains("| T03 | ca | 1 | 1/1 | N/A |", StringComparison.Ordinal), "agy headline should display N/A for missing cost");
+        Assert(agyOnly.Contains("| Cost ($) | N/A | N/A |", StringComparison.Ordinal), "agy ratio table should display N/A for missing cost");
+        Assert(!agyOnly.Contains("| Cost ($) | 0.00", StringComparison.Ordinal), "agy detail should not display 0.00 for missing cost");
+        Assert(agyOnly.Contains("Antigravity conversation cleanup failed", StringComparison.Ordinal), "cleanup failure note should appear in report");
+
+        string separated = ReportWriter.Markdown([agyCa, agyVsa, claudeCa, claudeVsa], "mixed", combineConfigs: false);
+        Assert(separated.Contains("## agy / gemini-4-neon (effort: high)", StringComparison.Ordinal), "mixed report must separate agy config");
+        Assert(separated.Contains("## claude / claude-opus-5-5 (effort: high)", StringComparison.Ordinal), "mixed report must separate claude config");
+        Assert(separated.Contains("| Cost ($) | 0.80 | 0.80 |", StringComparison.Ordinal), "claude section must preserve 0.40/0.50 = 0.80 ratio");
+        Assert(separated.Contains("| Total tokens | 0.80 | 0.80 |", StringComparison.Ordinal), "agy section must preserve 400k/500k = 0.80 ratio");
+
+        string combined = ReportWriter.Markdown([agyCa, agyVsa, claudeCa, claudeVsa], "mixed", combineConfigs: true);
+        Assert(combined.Contains("combined across 2 configurations", StringComparison.Ordinal), "combined report header should note combined configs");
+        Assert(combined.Contains("| T03 | ca | 2 | 2/2 | 0.50 |", StringComparison.Ordinal), "combined cost median must exclude null agy costs");
+        Assert(combined.Contains("| T03 | vsa | 2 | 2/2 | 0.40 |", StringComparison.Ordinal), "combined cost median must exclude null agy costs");
+        Assert(combined.Contains("| Cost ($) | 0.80 | 0.80 |", StringComparison.Ordinal), "combined cost ratio must exclude null agy costs");
+    }
+
+    private static void TestCleanupAuditSerialization()
+    {
+        var audit = new MemoryAudit("", [], new CleanupResult("conv-123", Attempted: true, Succeeded: false, ExitCode: 1, Error: "boom"));
+        JsonObject json = audit.ToJson();
+        AssertEqual("conv-123", json["conversationCleanup"]?["conversationId"]?.GetValue<string>(), "cleanup conversationId");
+        AssertEqual(false, json["conversationCleanup"]?["succeeded"]?.GetValue<bool>(), "cleanup succeeded");
+
+        var claudeAudit = new MemoryAudit("/tmp/.claude/projects/x", []);
+        Assert(claudeAudit.ToJson()["conversationCleanup"] is null, "claude memory audit should omit conversationCleanup");
+    }
+
+    private static RunRow MakeRow(
+        string runId, string task, string arch, int run, string agent, string model, string effort,
+        double? cost, long tokens, bool cleanupFailed = false) =>
+        new(runId, task, arch, run, agent, model, effort, AgentsMd: true, Correct: true,
+            TaskPassed: 8, TaskTotal: 8, BaselinePassed: 77, BaselineTotal: 77,
+            Cost: cost, TotalTokens: tokens, OutputTokens: 5000, CacheReadTokens: tokens - 5000, FreshInputTokens: 5000, PeakContext: 40000,
+            WallSeconds: 100, ApiSeconds: 80, ToolSeconds: 20, Turns: 10, ToolCalls: 20,
+            ReadCalls: 10, FilesRead: 10, SearchCalls: 0, EditCalls: 2, FilesEdited: 1, ShellCalls: 4, Builds: 1, Tests: 1,
+            DiffFiles: 1, DiffSourceFiles: 1, DiffAdded: 10, DiffRemoved: 2, PermissionDenials: 0, TimedOut: false, MemoryFiles: 0, CleanupFailed: cleanupFailed);
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new BenchException($"Self-test failed: {message}");
+        }
+    }
+
+    private static void AssertEqual<T>(T expected, T actual, string label)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        {
+            throw new BenchException($"Self-test failed ({label}): expected '{expected}', got '{actual}'.");
+        }
+    }
 }

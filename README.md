@@ -90,7 +90,7 @@ Each app has an `AGENTS.md` that explains its layout and conventions. `CLAUDE.md
 - [.NET 11 SDK](https://dotnet.microsoft.com/download)
 - [Docker](https://www.docker.com/), running (the tests start Postgres with Testcontainers)
 - Git
-- [Claude Code](https://claude.com/claude-code), installed and logged in (only needed for real agent runs)
+- [Claude Code](https://claude.com/claude-code) or Antigravity CLI (`agy`), installed and logged in (only needed for real agent runs)
 
 I've run the harness on Windows and macOS.
 
@@ -141,7 +141,7 @@ dotnet run harness/bench.cs -- run --task all --runs 5 --model claude-opus-5-5 -
 Results go to `results/<run id>/`, which is ignored by git. Open `report.md` for the summary. Each run folder also has
 the transcript, the diff and the test output.
 
-To build one report from everything in `results/`:
+To build one report from everything in `results/` (different agents, models or effort levels are reported in separate sections unless you pass `--combine`):
 
 ```bash
 dotnet run harness/bench.cs -- report
@@ -179,8 +179,9 @@ Claude Code saved under `~/.claude/projects` for that workspace, so runs can't l
 | `--task` | required | `T01`, `T01,T05` or `all`. |
 | `--arch` | `ca,vsa` | Run only one app. |
 | `--runs` | `1` | Runs per task and app. Results vary a lot, so use 3 or more. |
-| `--model` | `sonnet` | Any model Claude Code accepts. Use a full model ID for comparable results. |
-| `--effort` | Claude Code's default | Reasoning effort. |
+| `--agent` | `claude` | Agent CLI to drive: `claude` (Claude Code) or `agy` (Antigravity CLI). |
+| `--model` | `sonnet` (`claude`) / `gemini-4-neon` (`agy`) | Any model the selected CLI accepts. Use a full model ID for comparable results. |
+| `--effort` | CLI default (`claude`) / `high` (`agy`) | Reasoning effort. |
 | `--no-agents-md` | off | Remove `AGENTS.md` and `CLAUDE.md`, so the agent has to work out the layout itself. |
 | `--parallel` | off | Run both apps at the same time. Faster, but the timings get noisier. |
 | `--yolo` | off | Skip all permission checks. |
@@ -192,7 +193,14 @@ Claude Code saved under `~/.claude/projects` for that workspace, so runs can't l
 
 ## Use a different agent
 
-The harness only drives Claude Code, but you can run any agent by hand and grade it with the same tests:
+The harness drives Claude Code (`--agent claude`, default) and Antigravity CLI (`--agent agy`, defaulting to `gemini-4-neon` at `high` effort):
+
+```bash
+dotnet run harness/bench.cs -- probe --agent agy
+dotnet run harness/bench.cs -- run --task T03 --agent agy
+```
+
+To run any other agent by hand and grade it with the same tests:
 
 ```bash
 dotnet run harness/bench.cs -- prepare --arch vsa --task T01 --out ../bench-vsa-t01/workspace

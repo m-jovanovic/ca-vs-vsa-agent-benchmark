@@ -107,6 +107,8 @@ Keep in mind:
   harness turns some of those patterns into file names that don't exist. I counted a file as read when at least 60% of its
   distinctive lines came back to the agent. The result is about the same at 40% and 80%.
   Don't compare these counts with the ones in the main README, which came from the harness.
+- The Mac mini wasn't idle. A separate Postgres load-testing setup was running on it for most of the benchmark, so treat the
+  times as less certain than the costs. Both models ran side by side, so they shared the same conditions.
 - Both apps are small, about 2,000 lines each.
 - I only tested high effort. Other effort levels could give different results.
 - I didn't compare the quality of the code beyond the build, the analyzers and the tests.

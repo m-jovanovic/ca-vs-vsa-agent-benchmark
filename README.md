@@ -13,7 +13,8 @@ This time I kept the model fixed within each comparison and changed the coding a
 The write-up includes results for both architectures and the numbers from all 80 runs.
 
 I later [repeated the benchmark with Opus 5.5 and Opus 5.6](benchmarks/opus-5-6/README.md).
-VSA was cheaper with both models, by 11% and 9%.
+With the same permissions as here, VSA was cheaper with both models, by 11% and 9%.
+With the permission checks turned off, the gap shrank to 3% and 5%, which could be chance.
 
 ## My thesis
 
@@ -57,6 +58,8 @@ Keep in mind:
 
 - Both apps are small, about 2,000 lines each. A bigger codebase could give different results.
 - For this first experiment I only tested one agent with one model.
+- The harness refuses some of the agent's commands by default. In my later runs, the gap was
+  [much smaller without those permission checks](benchmarks/opus-5-6/README.md#without-permission-checks).
 - I didn't compare the quality of the code beyond the build, the analyzers and the tests.
 - I threw out an earlier batch, because the VSA app started with build warnings that the agent stopped to fix.
 - In these runs the instructions were in `CLAUDE.md`. I moved them to `AGENTS.md` when I published the repo.
